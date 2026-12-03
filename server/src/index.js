@@ -542,9 +542,9 @@ app.get('/api/analytics/dashboard', authenticate, async (req, res) => {
               p.title AS problem_title, p.difficulty, p.tags
        FROM submissions s
        JOIN problems p ON p.id = s.problem_id
-       WHERE s.user_id = ? AND s.created_at >= DATE_SUB(NOW(), INTERVAL ${days} DAY)
+       WHERE s.user_id = ? AND s.created_at >= NOW() - (? * INTERVAL '1 day')
        ORDER BY s.created_at DESC`,
-      [req.user.id]
+      [req.user.id, days]
     );
 
     res.json({ submissions: subs, range });
@@ -559,8 +559,8 @@ app.get('/api/contests', async (_req, res) => {
   try {
     const [rows] = await pool.query(`
       SELECT c.id, c.title, c.starts_at, c.duration_minutes, c.status,
-             (SELECT COUNT(*) FROM contest_problems cp WHERE cp.contest_id = c.id) as problem_count,
-             (SELECT COUNT(*) FROM contest_registrations cr WHERE cr.contest_id = c.id) as registered_count
+             (SELECT COUNT(*)::int FROM contest_problems cp WHERE cp.contest_id = c.id) as problem_count,
+             (SELECT COUNT(*)::int FROM contest_registrations cr WHERE cr.contest_id = c.id) as registered_count
       FROM contests c 
       ORDER BY c.starts_at ASC
     `);
@@ -592,7 +592,7 @@ app.get('/api/contests/:id', async (req, res) => {
 
     // Registered count
     const [regCount] = await pool.execute(
-      'SELECT COUNT(*) as count FROM contest_registrations WHERE contest_id = ?',
+      'SELECT COUNT(*)::int as count FROM contest_registrations WHERE contest_id = ?',
       [contestId]
     );
 
@@ -633,7 +633,7 @@ app.post('/api/contests/:id/register', authenticate, async (req, res) => {
     if (!contest[0]) return res.status(404).json({ message: 'Contest not found.' });
 
     await pool.execute(
-      'INSERT IGNORE INTO contest_registrations (contest_id, user_id) VALUES (?, ?)',
+      'INSERT INTO contest_registrations (contest_id, user_id) VALUES (?, ?) ON CONFLICT (contest_id, user_id) DO NOTHING',
       [contestId, req.user.id]
     );
     res.json({ message: 'Successfully registered for contest!', registered: true });
@@ -766,7 +766,7 @@ app.get('/api/contests/:id/standings', async (req, res) => {
 app.get('/api/leaderboard', async (_req, res) => {
   try {
     const [rows] = await pool.query(
-      "SELECT u.username, u.name, COUNT(DISTINCT CASE WHEN s.verdict='Accepted' THEN s.problem_id END) solved, COALESCE(SUM(CASE WHEN s.verdict='Accepted' THEN 100 ELSE 0 END),0) score FROM users u LEFT JOIN submissions s ON u.id=s.user_id GROUP BY u.id ORDER BY score DESC, solved DESC LIMIT 10"
+      "SELECT u.username, u.name, COUNT(DISTINCT CASE WHEN s.verdict='Accepted' THEN s.problem_id END)::int AS solved, COALESCE(SUM(CASE WHEN s.verdict='Accepted' THEN 100 ELSE 0 END),0)::int AS score FROM users u LEFT JOIN submissions s ON u.id=s.user_id GROUP BY u.id ORDER BY score DESC, solved DESC LIMIT 10"
     );
     res.json(rows);
   } catch (e) {
@@ -785,7 +785,7 @@ async function fetchUserProfile(userId, res) {
 
   // Total problems by difficulty
   const [difficultyTotals] = await pool.query(
-    'SELECT difficulty, COUNT(*) as count FROM problems GROUP BY difficulty'
+    'SELECT difficulty, COUNT(*)::int as count FROM problems GROUP BY difficulty'
   );
   const totals = { Easy: 0, Medium: 0, Hard: 0, Total: 0 };
   for (const d of difficultyTotals) {
@@ -795,10 +795,10 @@ async function fetchUserProfile(userId, res) {
 
   // User solved problems by difficulty
   const [solvedRows] = await pool.execute(
-    `SELECT p.difficulty, COUNT(DISTINCT p.id) as solved 
-     FROM submissions s 
-     JOIN problems p ON p.id = s.problem_id 
-     WHERE s.user_id = ? AND s.verdict = 'Accepted' 
+    `SELECT p.difficulty, COUNT(DISTINCT p.id)::int as solved
+     FROM submissions s
+     JOIN problems p ON p.id = s.problem_id
+     WHERE s.user_id = ? AND s.verdict = 'Accepted'
      GROUP BY p.difficulty`,
     [user.id]
   );
@@ -810,7 +810,7 @@ async function fetchUserProfile(userId, res) {
 
   // Submission summary stats
   const [subStats] = await pool.execute(
-    "SELECT COUNT(*) as total_submissions, COUNT(CASE WHEN verdict = 'Accepted' THEN 1 END) as total_accepted FROM submissions WHERE user_id = ?",
+    "SELECT COUNT(*)::int as total_submissions, COUNT(CASE WHEN verdict = 'Accepted' THEN 1 END)::int as total_accepted FROM submissions WHERE user_id = ?",
     [user.id]
   );
   const totalSubmissions = Number(subStats[0]?.total_submissions || 0);
@@ -819,8 +819,8 @@ async function fetchUserProfile(userId, res) {
 
   const [rankRows] = await pool.query(`
     SELECT u.id,
-           COUNT(DISTINCT CASE WHEN s.verdict = 'Accepted' THEN s.problem_id END) AS solved,
-           COALESCE(SUM(CASE WHEN s.verdict = 'Accepted' THEN 100 ELSE 0 END), 0) AS score
+           COUNT(DISTINCT CASE WHEN s.verdict = 'Accepted' THEN s.problem_id END)::int AS solved,
+           COALESCE(SUM(CASE WHEN s.verdict = 'Accepted' THEN 100 ELSE 0 END), 0)::int AS score
     FROM users u
     LEFT JOIN submissions s ON s.user_id = u.id
     GROUP BY u.id
@@ -830,11 +830,11 @@ async function fetchUserProfile(userId, res) {
 
   // 365-day submission heatmap activity
   const [activityRows] = await pool.execute(
-    `SELECT DATE_FORMAT(created_at, '%Y-%m-%d') as date, COUNT(*) as count 
-     FROM submissions 
-     WHERE user_id = ? AND created_at >= DATE_SUB(CURDATE(), INTERVAL 365 DAY) 
-     GROUP BY DATE_FORMAT(created_at, '%Y-%m-%d') 
-     ORDER BY date ASC`,
+    `SELECT to_char(created_at::date, 'YYYY-MM-DD') as date, COUNT(*)::int as count
+     FROM submissions
+     WHERE user_id = ? AND created_at >= CURRENT_DATE - INTERVAL '365 days'
+     GROUP BY created_at::date
+     ORDER BY created_at::date ASC`,
     [user.id]
   );
 
@@ -906,10 +906,10 @@ app.get('/api/submissions/:id/code', authenticate, async (req, res) => {
   const id = Number(req.params.id);
   try {
     const [rows] = await pool.execute(
-      `SELECT s.id, s.user_id, u.username, p.title as problem_title, p.slug as problem_slug, s.language, s.source_code, s.verdict, s.runtime_ms, s.created_at 
-       FROM submissions s 
-       JOIN problems p ON p.id = s.problem_id 
-       JOIN users u ON u.id = s.user_id 
+      `SELECT s.id, s.user_id, u.username, p.title as problem_title, p.slug as problem_slug, s.language, s.source_code, s.verdict, s.runtime_ms, s.created_at
+       FROM submissions s
+       JOIN problems p ON p.id = s.problem_id
+       JOIN users u ON u.id = s.user_id
         WHERE s.id = ? AND s.user_id = ? LIMIT 1`,
        [id, req.user.id]
     );

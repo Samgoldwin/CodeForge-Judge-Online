@@ -1,94 +1,184 @@
-import mysql from 'mysql2/promise';
+﻿import pg from 'pg';
 import dotenv from 'dotenv';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import PROBLEMS from './problems.seed.js';
 
+const { Pool } = pg;
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config();
 dotenv.config({ path: path.join(__dirname, '../.env') });
 
+function shouldUseSsl(connectionString) {
+  if (process.env.DB_SSL === 'true') return true;
+  if (process.env.DB_SSL === 'false') return false;
+  if (!connectionString) return false;
+  return /supabase|sslmode=require/i.test(connectionString);
+}
 
-export const pool = mysql.createPool(
-  process.env.MYSQL_URL || process.env.DATABASE_URL || {
-    host: process.env.MYSQLHOST || process.env.DB_HOST || '127.0.0.1',
-    port: Number(process.env.MYSQLPORT || process.env.DB_PORT || 3306),
-    user: process.env.MYSQLUSER || process.env.DB_USER || 'root',
-    password: process.env.MYSQLPASSWORD ?? process.env.DB_PASSWORD ?? '',
-    database: process.env.MYSQLDATABASE || process.env.DB_NAME || 'CodeTest',
-    waitForConnections: true,
-    connectionLimit: 10,
-    connectTimeout: 15000,
-    enableKeepAlive: true,
-    ssl: process.env.DB_SSL === 'true' ? { rejectUnauthorized: false } : undefined
+function buildPoolConfig() {
+  const connectionString = process.env.DATABASE_URL || process.env.POSTGRES_URL || process.env.SUPABASE_DB_URL;
+  const base = {
+    max: 10,
+    connectionTimeoutMillis: 15000,
+    idleTimeoutMillis: 30000,
+  };
+
+  if (connectionString) {
+    return {
+      ...base,
+      connectionString,
+      ssl: shouldUseSsl(connectionString) ? { rejectUnauthorized: false } : undefined,
+    };
   }
-);
 
+  return {
+    ...base,
+    host: process.env.PGHOST || process.env.DB_HOST || '127.0.0.1',
+    port: Number(process.env.PGPORT || process.env.DB_PORT || 5432),
+    user: process.env.PGUSER || process.env.DB_USER || 'postgres',
+    password: process.env.PGPASSWORD ?? process.env.DB_PASSWORD ?? '',
+    database: process.env.PGDATABASE || process.env.DB_NAME || 'postgres',
+    ssl: shouldUseSsl() ? { rejectUnauthorized: false } : undefined,
+  };
+}
 
+function convertPlaceholders(sql) {
+  let index = 0;
+  return String(sql).replace(/\?/g, () => `$${++index}`);
+}
+
+function normalizeError(err) {
+  if (!err || typeof err !== 'object') return err;
+  if (err.code === '23505' && !err.code_mysql) err.code_mysql = 'ER_DUP_ENTRY';
+  // Preserve mysql-style checks used in codebase
+  if (err.code_mysql === 'ER_DUP_ENTRY') err.code = 'ER_DUP_ENTRY';
+  if (err.code === '23505') err.code = 'ER_DUP_ENTRY';
+  return err;
+}
+
+const rawPool = new Pool(buildPoolConfig());
+
+function isInsertWithoutReturning(sql) {
+  return /^\s*insert\s+/i.test(sql) && !/\breturning\b/i.test(sql);
+}
+
+async function queryCompat(sql, params = []) {
+  const text = convertPlaceholders(sql);
+  const values = Array.isArray(params) ? params : [params];
+  try {
+    let finalText = text;
+    if (isInsertWithoutReturning(finalText)) {
+      finalText = `${finalText} RETURNING id`;
+    }
+    const res = await rawPool.query(finalText, values);
+    const rows = res.rows || [];
+    // mysql2 returns [rows, fields]; code destructures [rows] or [result]
+    // For INSERT, code expects result.insertId
+    if (/^\s*insert\s+/i.test(text)) {
+      const insertId = rows[0]?.id;
+      const result = {
+        insertId,
+        rows,
+        rowCount: res.rowCount,
+        affectedRows: res.rowCount,
+      };
+      return [result, res.fields];
+    }
+    // For UPDATE/DELETE, code sometimes checks affectedRows; return rows but also attach
+    if (/^\s*(update|delete)\s+/i.test(text)) {
+      rows.affectedRows = res.rowCount;
+      rows.rowCount = res.rowCount;
+      return [rows, res.fields];
+    }
+    return [rows, res.fields];
+  } catch (err) {
+    throw normalizeError(err);
+  }
+}
+
+export const pool = {
+  query: (sql, params) => queryCompat(sql, params),
+  execute: (sql, params) => queryCompat(sql, params),
+  connect: () => rawPool.connect(),
+  end: () => rawPool.end(),
+  _raw: rawPool,
+};
+
+async function columnExists(table, column) {
+  const [rows] = await pool.query(
+    `SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = ? AND column_name = ? LIMIT 1`,
+    [table, column]
+  );
+  return rows.length > 0;
+}
 
 export async function initDatabase() {
   try {
-    // 1. Create users table
     await pool.query(`
       CREATE TABLE IF NOT EXISTS users (
-        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        id SERIAL PRIMARY KEY,
         name VARCHAR(100) NOT NULL,
         username VARCHAR(40) NOT NULL UNIQUE,
         email VARCHAR(150) NOT NULL UNIQUE,
         password_hash VARCHAR(255) NOT NULL,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        is_admin BOOLEAN DEFAULT FALSE,
+        created_at TIMESTAMPTZ DEFAULT NOW()
       )
     `);
 
-    // 2. Create problems table
     await pool.query(`
       CREATE TABLE IF NOT EXISTS problems (
-        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        id SERIAL PRIMARY KEY,
         slug VARCHAR(100) NOT NULL UNIQUE,
         title VARCHAR(180) NOT NULL,
-        difficulty ENUM('Easy','Medium','Hard') NOT NULL,
+        difficulty VARCHAR(20) NOT NULL CHECK (difficulty IN ('Easy','Medium','Hard')),
         tags VARCHAR(255) NOT NULL,
         description TEXT NOT NULL,
         input_format TEXT,
         output_format TEXT,
         example_input TEXT,
         example_output TEXT,
-        solved_count INT UNSIGNED DEFAULT 0,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        solved_count INTEGER DEFAULT 0,
+        created_at TIMESTAMPTZ DEFAULT NOW()
       )
     `);
 
-    // Seed default problems (upsert by slug so existing DBs get new problems too)
     console.log('[Database] Seeding default problems...');
     for (const p of PROBLEMS) {
       await pool.execute(
-        'INSERT INTO problems (slug, title, difficulty, tags, description, input_format, output_format, example_input, example_output, solved_count) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE title = VALUES(title), difficulty = VALUES(difficulty), tags = VALUES(tags), description = VALUES(description), input_format = VALUES(input_format), output_format = VALUES(output_format), example_input = VALUES(example_input), example_output = VALUES(example_output), solved_count = VALUES(solved_count)',
+        `INSERT INTO problems (slug, title, difficulty, tags, description, input_format, output_format, example_input, example_output, solved_count)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (slug) DO UPDATE SET
+           title = EXCLUDED.title,
+           difficulty = EXCLUDED.difficulty,
+           tags = EXCLUDED.tags,
+           description = EXCLUDED.description,
+           input_format = EXCLUDED.input_format,
+           output_format = EXCLUDED.output_format,
+           example_input = EXCLUDED.example_input,
+           example_output = EXCLUDED.example_output,
+           solved_count = EXCLUDED.solved_count`,
         [p.slug, p.title, p.difficulty, p.tags, p.description, p.input_format || '', p.output_format || '', p.example_input || '', p.example_output || '', Number(p.solved_count || 0)]
       );
     }
 
-    // 3. Create test_cases table
     await pool.query(`
       CREATE TABLE IF NOT EXISTS test_cases (
-        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-        problem_id INT UNSIGNED NOT NULL,
+        id SERIAL PRIMARY KEY,
+        problem_id INTEGER NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
         input_data TEXT NOT NULL,
         expected_output TEXT NOT NULL,
         is_sample BOOLEAN DEFAULT FALSE,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY (problem_id) REFERENCES problems(id) ON DELETE CASCADE
+        created_at TIMESTAMPTZ DEFAULT NOW()
       )
     `);
 
-    // Ensure is_sample column exists in test_cases
-    const [tcCols] = await pool.query(
-      "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'test_cases' AND COLUMN_NAME = 'is_sample'"
-    );
-    if (tcCols.length === 0) {
+    if (!(await columnExists('test_cases', 'is_sample'))) {
       await pool.query('ALTER TABLE test_cases ADD COLUMN is_sample BOOLEAN DEFAULT FALSE');
     }
 
-    // Ensure test cases are in sync for seeded problems
     const [problems] = await pool.query('SELECT id, slug FROM problems');
     const problemBySlug = new Map(problems.map((p) => [p.slug, p.id]));
     const seededProblemIds = [];
@@ -112,84 +202,70 @@ export async function initDatabase() {
       }
     }
 
-    // 4. Create contests table
     await pool.query(`
       CREATE TABLE IF NOT EXISTS contests (
-        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+        id SERIAL PRIMARY KEY,
         title VARCHAR(180) NOT NULL,
-        starts_at DATETIME NOT NULL,
-        duration_minutes INT UNSIGNED NOT NULL,
-        status ENUM('Upcoming','Live','Finished') DEFAULT 'Upcoming'
+        starts_at TIMESTAMPTZ NOT NULL,
+        duration_minutes INTEGER NOT NULL,
+        status VARCHAR(20) DEFAULT 'Upcoming' CHECK (status IN ('Upcoming','Live','Finished'))
       )
     `);
 
-    // Keep existing databases compatible with the is_admin column.
-    const [adminColumn] = await pool.query(
-      "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME = 'is_admin'"
-    );
-    if (adminColumn.length === 0) {
+    if (!(await columnExists('users', 'is_admin'))) {
       await pool.query('ALTER TABLE users ADD COLUMN is_admin BOOLEAN DEFAULT FALSE');
     }
 
-    // Seed default contests if empty
-    const [contestCount] = await pool.query('SELECT COUNT(*) as count FROM contests');
-    if (contestCount[0].count === 0) {
+    const [contestCountRows] = await pool.query('SELECT COUNT(*)::int AS count FROM contests');
+    const contestCount = Number(contestCountRows[0]?.count || 0);
+    if (contestCount === 0) {
       await pool.query(`
         INSERT INTO contests (id, title, starts_at, duration_minutes, status) VALUES
-        (1, 'Weekly Challenge #1', DATE_ADD(NOW(), INTERVAL 2 DAY), 120, 'Upcoming'),
-        (2, 'Algorithms Sprint 2026', DATE_SUB(NOW(), INTERVAL 1 HOUR), 90, 'Live'),
-        (3, 'Beginner Byte Battle', DATE_SUB(NOW(), INTERVAL 5 DAY), 60, 'Finished');
+        (1, 'Weekly Challenge #1', NOW() + INTERVAL '2 days', 120, 'Upcoming'),
+        (2, 'Algorithms Sprint 2026', NOW() - INTERVAL '1 hour', 90, 'Live'),
+        (3, 'Beginner Byte Battle', NOW() - INTERVAL '5 days', 60, 'Finished')
+        ON CONFLICT (id) DO NOTHING
       `);
+      await pool.query(`SELECT setval(pg_get_serial_sequence('contests','id'), GREATEST((SELECT MAX(id) FROM contests), 1))`);
     }
 
-    // 5. Create submissions table
     await pool.query(`
       CREATE TABLE IF NOT EXISTS submissions (
-        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-        user_id INT UNSIGNED NOT NULL,
-        problem_id INT UNSIGNED NOT NULL,
-        contest_id INT UNSIGNED NULL,
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        problem_id INTEGER NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
+        contest_id INTEGER NULL,
         language VARCHAR(30) NOT NULL,
-        source_code MEDIUMTEXT NOT NULL,
-        status ENUM('queued', 'processing', 'completed', 'failed') DEFAULT 'queued',
+        source_code TEXT NOT NULL,
+        status VARCHAR(20) DEFAULT 'queued' CHECK (status IN ('queued','processing','completed','failed')),
         verdict VARCHAR(30) NOT NULL DEFAULT 'Queued',
-        runtime_ms INT UNSIGNED NULL,
-        memory_mb INT UNSIGNED NULL,
-        passed_test_cases INT UNSIGNED DEFAULT 0,
-        total_test_cases INT UNSIGNED DEFAULT 0,
+        runtime_ms INTEGER NULL,
+        memory_mb INTEGER NULL,
+        passed_test_cases INTEGER DEFAULT 0,
+        total_test_cases INTEGER DEFAULT 0,
         error_detail TEXT NULL,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
-        FOREIGN KEY (problem_id) REFERENCES problems(id) ON DELETE CASCADE
+        created_at TIMESTAMPTZ DEFAULT NOW()
       )
     `);
 
-    // Keep older databases compatible with the submission metrics shown by the UI.
-    const [submissionMemoryColumn] = await pool.query(
-      "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'submissions' AND COLUMN_NAME = 'memory_mb'"
-    );
-    if (submissionMemoryColumn.length === 0) {
-      await pool.query('ALTER TABLE submissions ADD COLUMN memory_mb INT UNSIGNED NULL AFTER runtime_ms');
+    if (!(await columnExists('submissions', 'memory_mb'))) {
+      await pool.query('ALTER TABLE submissions ADD COLUMN memory_mb INTEGER NULL');
     }
 
-    // 6. Create contest_problems table
     await pool.query(`
       CREATE TABLE IF NOT EXISTS contest_problems (
-        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-        contest_id INT UNSIGNED NOT NULL,
-        problem_id INT UNSIGNED NOT NULL,
+        id SERIAL PRIMARY KEY,
+        contest_id INTEGER NOT NULL REFERENCES contests(id) ON DELETE CASCADE,
+        problem_id INTEGER NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
         letter_order VARCHAR(4) NOT NULL DEFAULT 'A',
-        points INT UNSIGNED NOT NULL DEFAULT 100,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        UNIQUE KEY unique_contest_problem (contest_id, problem_id),
-        FOREIGN KEY (contest_id) REFERENCES contests(id) ON DELETE CASCADE,
-        FOREIGN KEY (problem_id) REFERENCES problems(id) ON DELETE CASCADE
+        points INTEGER NOT NULL DEFAULT 100,
+        created_at TIMESTAMPTZ DEFAULT NOW(),
+        UNIQUE (contest_id, problem_id)
       )
     `);
 
-    // Seed contest problems if empty
-    const [existingCP] = await pool.query('SELECT COUNT(*) as count FROM contest_problems');
-    if (existingCP[0].count === 0) {
+    const [existingCPRows] = await pool.query('SELECT COUNT(*)::int AS count FROM contest_problems');
+    if (Number(existingCPRows[0]?.count || 0) === 0) {
       await pool.query(`
         INSERT INTO contest_problems (contest_id, problem_id, letter_order, points) VALUES
         (1, 1, 'A', 100),
@@ -197,50 +273,45 @@ export async function initDatabase() {
         (1, 3, 'C', 300),
         (2, 2, 'A', 100),
         (2, 4, 'B', 300)
+        ON CONFLICT DO NOTHING
       `).catch(() => {});
     }
 
-    // 7. Create contest_registrations table
     await pool.query(`
       CREATE TABLE IF NOT EXISTS contest_registrations (
-        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-        contest_id INT UNSIGNED NOT NULL,
-        user_id INT UNSIGNED NOT NULL,
-        registered_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        UNIQUE KEY unique_contest_registration (contest_id, user_id),
-        FOREIGN KEY (contest_id) REFERENCES contests(id) ON DELETE CASCADE,
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        id SERIAL PRIMARY KEY,
+        contest_id INTEGER NOT NULL REFERENCES contests(id) ON DELETE CASCADE,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        registered_at TIMESTAMPTZ DEFAULT NOW(),
+        UNIQUE (contest_id, user_id)
       )
     `);
 
-    // 8. Create discussions table
     await pool.query(`
       CREATE TABLE IF NOT EXISTS discussions (
-        id INT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
-        user_id INT UNSIGNED NOT NULL,
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
         category VARCHAR(50) NOT NULL DEFAULT 'Solutions',
         title VARCHAR(255) NOT NULL,
         content TEXT NOT NULL,
-        likes INT UNSIGNED DEFAULT 0,
-        replies_count INT UNSIGNED DEFAULT 0,
-        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        likes INTEGER DEFAULT 0,
+        replies_count INTEGER DEFAULT 0,
+        created_at TIMESTAMPTZ DEFAULT NOW()
       )
     `);
 
-    // Ensure demo user exists for seeding discussions
-    const [existingUsers] = await pool.query('SELECT COUNT(*) as count FROM users');
-    if (existingUsers[0].count === 0) {
+    const [existingUsers] = await pool.query('SELECT COUNT(*)::int AS count FROM users');
+    if (Number(existingUsers[0]?.count || 0) === 0) {
       await pool.query(`
         INSERT INTO users (name, username, email, password_hash, is_admin) VALUES
-        ('CodeTest Admin', 'admin', 'admin@CodeTest.dev', '$2a$10$wO082w1v2gUf7UomJk582OB2B1B6F64gK.aP9mR5O3C/e0fFfJgXW', TRUE);
+        ('CodeTest Admin', 'admin', 'admin@CodeTest.dev', '$2a$10$wO082w1v2gUf7UomJk582OB2B1B6F64gK.aP9mR5O3C/e0fFfJgXW', TRUE)
+        ON CONFLICT (username) DO NOTHING
       `).catch(() => {});
     }
 
-    // Seed default discussions if empty
-    const [existingDiscussions] = await pool.query('SELECT COUNT(*) as count FROM discussions');
-    if (existingDiscussions[0].count === 0) {
-      const [users] = await pool.query('SELECT id FROM users LIMIT 1');
+    const [existingDiscussions] = await pool.query('SELECT COUNT(*)::int AS count FROM discussions');
+    if (Number(existingDiscussions[0]?.count || 0) === 0) {
+      const [users] = await pool.query('SELECT id FROM users ORDER BY id ASC LIMIT 1');
       if (users.length > 0) {
         const authorId = users[0].id;
         await pool.query(`
